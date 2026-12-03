@@ -121,7 +121,14 @@ private final class MovesAfterFirstRefusal: DiskOperating {
         }
         return OpResult(success: true)
     }
+    func unmount(mountPoint: String, force: Bool) -> OpResult {
+        inner.unmount(mountPoint: mountPoint, force: force)
+    }
     func mount(volumeBSDName: String) -> OpResult { inner.mount(volumeBSDName: volumeBSDName) }
+    func isLocked(volumeBSDName: String) -> Bool { inner.isLocked(volumeBSDName: volumeBSDName) }
+    func unlock(volumeBSDName: String, passphrase: String) -> OpResult {
+        inner.unlock(volumeBSDName: volumeBSDName, passphrase: passphrase)
+    }
     func eject(diskBSDName: String) -> OpResult { inner.eject(diskBSDName: diskBSDName) }
     func isAttached(diskBSDName: String) -> Bool { true }
     func identifies(_ volume: Volume, atBSDName bsdName: String) -> Bool {

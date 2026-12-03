@@ -413,6 +413,11 @@ case "mount":
                      result.success ? "mounted" : "FAILED", result.duration))
     }
     if !outcome.results.isEmpty { print("Timing: " + outcome.summary) }
+    // The command line never opens the keychain (VolumeLock.swift), so it
+    // cannot unlock an encrypted volume. Say where that can be done.
+    for locked in outcome.lockedOut {
+        print("\(locked.volume.displayName) is encrypted and locked. Use Mount in the DrivePark menu, which has its password or asks for it.")
+    }
     if let failure = outcome.failure {
         print(failure)
         exit(2)

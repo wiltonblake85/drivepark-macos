@@ -11,6 +11,15 @@
 //                  only counts once the login session says the screen is
 //                  locked (ScreenLock).
 //
+// A park that lands in a Time Machine backup (2026-12-02). By default it asks
+// Time Machine to stop and parks (Preferences.stopBackupToPark). With that
+// switched off it parks every other drive, leaves the destination to its
+// backup, and this file asks Time Machine every 20 s until the backup ends
+// and then parks the destination too; the same wait catches a backup that
+// would not stop. Before sleep there is no time, so that park always stops
+// the backup. The wait ends by itself once the screen is unlocked or the
+// displays come back.
+//
 // Auto-mount only ever undoes an auto-park, volume by volume. A drive the user
 // parked by hand stays parked through a wake cycle, because they had a reason.
 // AppState records what each automatic park took down
@@ -27,6 +36,9 @@ final class TriggerCoordinator {
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var distributedObservers: [NSObjectProtocol] = []
     private var pendingMount: DispatchWorkItem?
+    /// Counts up whenever a wait for a backup starts or is called off, so a
+    /// check that was already under way can tell it is no longer wanted.
+    private var backupWaitGeneration = 0
 
     weak var state: AppState?
 
@@ -112,6 +124,7 @@ final class TriggerCoordinator {
             return
         }
         pendingMount?.cancel()
+        backupWaitGeneration += 1
         let budget = Preferences.sleepParkBudget
         let deadline = Date().addingTimeInterval(budget)
 
@@ -120,15 +133,92 @@ final class TriggerCoordinator {
         DispatchQueue.global().asyncAfter(deadline: .now() + budget + 2) { allow() }
 
         Preferences.recordDiagnostic("wakeArm", "systemSleep park started")
-        state.park(trigger: .systemSleep, deadline: deadline) { _ in allow() }
+        // Sleep cuts a backup off whatever DrivePark does, and a lid closing
+        // is usually an undock. Stopped and unmounted beats cut off and still
+        // mounted when the cable comes out.
+        state.park(trigger: .systemSleep, deadline: deadline, backup: .stopBackupIfRunning) { _ in allow() }
     }
 
-    private func fire(_ trigger: ParkTrigger) {
+    /// - Parameter afterBackup: this is the park a wait for a backup ends
+    ///   with. If something else has the floor right then, it goes back to
+    ///   waiting; the first park of a trigger just does not run, as before.
+    private func fire(_ trigger: ParkTrigger, afterBackup: Bool = false) {
         guard Preferences.isEnabled(trigger), let state, !state.volumes.isEmpty else { return }
         guard !state.nothingToPark else { return }
         pendingMount?.cancel()
+        backupWaitGeneration += 1
         Preferences.recordDiagnostic("wakeArm", "\(trigger.rawValue) park started")
-        state.park(trigger: trigger, deadline: nil, completion: nil)
+        let policy: BackupPolicy = Preferences.stopBackupToPark ? .stopBackupIfRunning : .parkTheRest
+        state.park(trigger: trigger, deadline: nil, backup: policy) { [weak self] outcome in
+            // Wait when the park left a destination to its backup, or could
+            // not run at all at the end of a wait. And when a park that was
+            // told to stop the backup did not come out parked while a backup
+            // is still running: it did not stop in time. A park that failed
+            // for any other reason is not retried here; nothing about it
+            // would change in 20 s.
+            var wait = outcome.map { !$0.backupInProgress.isEmpty } ?? afterBackup
+            if !wait, let outcome, !outcome.parked {
+                wait = SystemBackups().backupIsRunning() == true
+            }
+            guard wait else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.waitForBackup(trigger) }
+            }
+        }
+    }
+
+    /// Whether what set a trigger off is still true. A wait for a backup
+    /// must not outlive it: parking the backup drive under someone who has
+    /// come back to the Mac is the one thing this wait must never do.
+    private func stillHolds(_ trigger: ParkTrigger) -> Bool {
+        switch trigger {
+        case .screenLock: return ScreenLock.isLockedNow
+        case .displaySleep: return CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        case .systemSleep: return false
+        }
+    }
+
+    /// An automatic park left a Time Machine destination mounted. Ask until
+    /// the backup ends, then run the same park again: with Time Machine idle
+    /// it takes the destination, and if another backup has started it comes
+    /// back here.
+    private func waitForBackup(_ trigger: ParkTrigger) {
+        guard stillHolds(trigger) else {
+            Preferences.recordDiagnostic(
+                "backupWait", "\(trigger.rawValue) at \(Date()): not waiting, someone is back at the Mac")
+            return
+        }
+        backupWaitGeneration += 1
+        let generation = backupWaitGeneration
+        Preferences.recordDiagnostic(
+            "backupWait", "\(trigger.rawValue) park is waiting for Time Machine since \(Date())")
+        askAboutBackup(trigger, generation: generation)
+    }
+
+    private func askAboutBackup(_ trigger: ParkTrigger, generation: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Preferences.backupPollInterval) { [weak self] in
+            // tmutil off the main actor: it answers slowly around sleep.
+            Task.detached {
+                let running = SystemBackups().backupIsRunning()
+                await MainActor.run { [weak self] in
+                    guard let self, self.backupWaitGeneration == generation else { return }
+                    guard self.stillHolds(trigger) else {
+                        self.backupWaitGeneration += 1
+                        Preferences.recordDiagnostic(
+                            "backupWait", "\(trigger.rawValue): called off at \(Date()), someone is back at the Mac")
+                        return
+                    }
+                    // No answer is not "finished". Ask again.
+                    guard running == false else {
+                        self.askAboutBackup(trigger, generation: generation)
+                        return
+                    }
+                    Preferences.recordDiagnostic(
+                        "backupWait", "\(trigger.rawValue): Time Machine finished at \(Date()), parking what it was writing to")
+                    self.fire(trigger, afterBackup: true)
+                }
+            }
+        }
     }
 
     private func handleWake(reason: String) {
@@ -137,7 +227,13 @@ final class TriggerCoordinator {
         // outside whether the notification never arrived or a guard declined
         // it. A trigger that silently does not fire is the failure this app
         // exists to refuse, so it now reports which of the three it was.
-        guard Preferences.autoMountOnWake else {
+        // A park waiting on a backup is not called off here: the displays can
+        // come back with the screen still locked. It checks for itself that
+        // what set it off is still true (stillHolds).
+        //
+        // With auto-mount off, the wake still brings back a Time Machine
+        // destination an automatic park took down (AppState.mountAfterWake).
+        guard Preferences.autoMountOnWake || Preferences.mountTimeMachineByItself else {
             Preferences.recordDiagnostic("wake", "\(reason): auto-mount is off")
             return
         }

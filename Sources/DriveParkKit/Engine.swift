@@ -58,9 +58,12 @@ public struct ParkOutcome {
     /// What keeps the enclosure from being safe to power off, or nil when it
     /// is safe.
     public let safetyReason: String?
-    /// Set when this run touched nothing because Time Machine is backing up
-    /// to these volumes. A park a person asked for asks them about it and
-    /// runs again with `.stopBackupIfRunning`; an automatic one stops here.
+    /// The volumes this run left mounted because Time Machine is backing up
+    /// to them. Under `.refuseWhileBackingUp` the run touched nothing, and a
+    /// park a person asked for asks them about it and runs again with
+    /// `.stopBackupIfRunning`. Under `.parkTheRest` the run parked everything
+    /// else, and `parked` speaks for everything else only: the caller parks
+    /// these when the backup ends, and nothing is safe to unplug until then.
     public let backupInProgress: [Volume]
     /// For a park that did not verify as a whole: the volumes in its scope
     /// that the fresh read shows unmounted, which the veto keeps parked
@@ -164,7 +167,10 @@ public struct ParkOutcome {
     /// programs held them or where anything lives: `problem` names the
     /// blockers and their pids, and that stays in the menu and the CLI.
     public var cardProblem: String {
-        if !backupInProgress.isEmpty {
+        // Only when the backup is the whole story: a run that touched
+        // nothing. A park that went around a backup and then failed on
+        // another drive has that drive to name.
+        if !backupInProgress.isEmpty, results.isEmpty {
             return "Time Machine is backing up to "
                 + backupInProgress.map(\.displayName).joined(separator: ", ") + "."
         }
@@ -204,6 +210,10 @@ public struct VolumeMountResult {
     /// Wall-clock time for this volume's mount request. When the drive was
     /// spun down this is mostly the platters coming back up.
     public let duration: TimeInterval
+    /// Set when the volume is encrypted and could not be unlocked, so the
+    /// caller can ask a person for its password instead of reporting a
+    /// failure they can do nothing about.
+    public var lockProblem: LockProblem? = nil
 }
 
 public struct MountOutcome {
@@ -217,6 +227,12 @@ public struct MountOutcome {
     public var failure: String?
 
     public var summary: String { timing.summary }
+
+    /// Encrypted volumes that stayed locked because DrivePark has no
+    /// password for them, or because macOS refused the one it has.
+    public var lockedOut: [(volume: Volume, problem: LockProblem)] {
+        results.compactMap { result in result.lockProblem.map { (result.volume, $0) } }
+    }
 }
 
 /// Where a mount's wall-clock went. Same discipline as ParkTiming: measured,
@@ -246,29 +262,38 @@ public final class Engine {
     private let ops: DiskOperating?
     private let backups: BackupReading
     private let isIgnored: (String?) -> Bool
+    private let passphrase: (String) -> String?
     private let ladder: [TimeInterval]
     public static let retryDelays: [TimeInterval] = [0, 2, 5, 10]
 
     /// The real disks, through Disk Arbitration and diskutil.
-    public convenience init() {
+    ///
+    /// - Parameter passphrase: the password for an encrypted volume, by
+    ///   volume UUID. The app passes VolumePasswords.read; the command line
+    ///   passes nothing and never opens the keychain (VolumeLock.swift).
+    public convenience init(passphrase: @escaping (String) -> String? = { _ in nil }) {
         let ops = DiskOps()
         // The veto is registered once and gated by vetoedVolumeUUIDs: empty
         // set = inert, populated = active hold.
         ops?.startMountVeto()
-        self.init(discovery: SystemDiscovery(), ops: ops)
+        self.init(discovery: SystemDiscovery(), ops: ops, passphrase: passphrase)
     }
 
     /// - Parameter isIgnored: the ignore list. Injected so a test never reads
     ///   or writes the preferences of the Mac it runs on.
     /// - Parameter backups: Time Machine. Injected so a test never runs tmutil.
+    /// - Parameter passphrase: the password for an encrypted volume, by
+    ///   volume UUID. Injected so a test never opens a keychain.
     public init(discovery: DiskDiscovering, ops: DiskOperating?,
                 backups: BackupReading = SystemBackups(),
                 isIgnored: @escaping (String?) -> Bool = Preferences.isIgnored,
+                passphrase: @escaping (String) -> String? = { _ in nil },
                 retryDelays: [TimeInterval] = Engine.retryDelays) {
         self.discovery = discovery
         self.ops = ops
         self.backups = backups
         self.isIgnored = isIgnored
+        self.passphrase = passphrase
         self.ladder = retryDelays
     }
 
@@ -476,7 +501,7 @@ public final class Engine {
         for volume in systemVolumes {
             notes.append("\(volume.displayName): refused, mounted at \(volume.displayMountPoint ?? "?"), which belongs to the running system")
         }
-        let toUnmount = targets.filter { $0.isMounted && !isProtectedMountPoint($0.mountPoint) }
+        var toUnmount = targets.filter { $0.isMounted && !isProtectedMountPoint($0.mountPoint) }
         guard !toUnmount.isEmpty else {
             if systemVolumes.isEmpty {
                 notes.append("Nothing to park: no managed volume was mounted. Veto left as it was.")
@@ -489,33 +514,67 @@ public final class Engine {
 
         // Asked before anything is touched, the veto included.
         let backupStatus = backups.backupStatus()
-        // Parking a destination stops backups to it, which should be said.
-        for volume in timeMachineDestinations(in: toUnmount, status: backupStatus,
-                                              isDestination: backups.isBackupDestination) {
-            notes.append("\(volume.displayName): Time Machine backs up here. Backups to it stop "
-                         + "while it is parked and resume when it is mounted.")
-        }
         // A backup this park was told to stop holds the volume through
         // backupd, which runs as root, so lsof cannot name it.
         var timeMachineHolders: [String: [String]] = [:]
+        // Left mounted by this run, for the caller to park when the backup
+        // ends (.parkTheRest).
+        var waitingOnBackup: [Volume] = []
         switch backupCheck(toUnmount: toUnmount, status: backupStatus,
                            isDestination: backups.isBackupDestination) {
         case .clear(let note):
             if let note { notes.append(note) }
         case .backingUp(let busy):
             let names = busy.map(\.displayName).joined(separator: ", ")
-            guard case .stopBackupIfRunning = backup else {
+            switch backup {
+            case .refuseWhileBackingUp:
                 timing.total = Date().timeIntervalSince(started)
                 return ParkOutcome(notes: notes, timing: timing,
                                    failure: "Time Machine is backing up to \(names). Parking would stop "
                                        + "the backup, so nothing was parked.",
                                    backupInProgress: busy)
+            case .parkTheRest:
+                // Until 2026-12-02 an automatic park refused here like any
+                // other, so a screen lock that landed in a backup left every
+                // drive mounted and nothing came back for them. With hourly
+                // backups that is most days. The destination comes out of
+                // this run entirely: not unmounted, not vetoed, not expected
+                // unmounted by the verifying read.
+                waitingOnBackup = busy
+                let left = Set(busy.map(Self.key))
+                targets.removeAll { left.contains(Self.key($0)) }
+                toUnmount.removeAll { left.contains(Self.key($0)) }
+                notes.append("Time Machine is backing up to \(names). Left mounted until the backup "
+                             + "finishes; everything else is parked now.")
+                guard !toUnmount.isEmpty else {
+                    timing.total = Date().timeIntervalSince(started)
+                    return ParkOutcome(notes: notes, timing: timing, snapshot: before,
+                                       safetyReason: before.verdict.reason(isIgnored: isIgnored),
+                                       backupInProgress: busy)
+                }
+            case .stopBackupIfRunning:
+                // It used to unmount under the backup and hope. backupd then
+                // refused the unmount, or lost its destination mid-write.
+                progress("Stopping the Time Machine backup to \(names)")
+                if stopBackup(deadline: deadline) {
+                    notes.append("Time Machine was backing up to \(names). The backup was stopped, as "
+                                 + "asked, and picks up again on the next one.")
+                } else {
+                    notes.append("Time Machine was backing up to \(names) and had not stopped when the "
+                                 + "unmount was asked for. Parked anyway, as asked.")
+                }
+                for volume in busy {
+                    timeMachineHolders[volume.device] = ["Time Machine (a backup to this volume is running)"]
+                }
             }
-            notes.append("Time Machine was backing up to \(names). Parked anyway, as asked; "
-                         + "that backup stops and picks up again on the next one.")
-            for volume in busy {
-                timeMachineHolders[volume.device] = ["Time Machine (a backup to this volume is running)"]
-            }
+        }
+        // Parking a destination stops backups to it, which should be said.
+        // After the check above, so a destination left mounted for its
+        // backup is not described as parked.
+        for volume in timeMachineDestinations(in: toUnmount, status: backupStatus,
+                                              isDestination: backups.isBackupDestination) {
+            notes.append("\(volume.displayName): Time Machine backs up here. Backups to it stop "
+                         + "while it is parked and resume when it is mounted.")
         }
 
         // The veto goes up before the first unmount, not after the last
@@ -676,6 +735,8 @@ public final class Engine {
         let relocate = Self.relocator(discovery)
         let attempt = Set(toUnmount.map(\.device)).subtracting(skipVolumes)
         let lock = NSLock()
+        let mountsBefore = before.kernelMounts ?? []
+        var snapshotNotes: [String] = []
         var indexedResults: [(disk: Int, volume: Int, result: VolumeParkResult)] = []
         // The progress closure is not written for reentry: the app hops it to
         // the main actor, the CLI prints. Serialized, so neither has to be.
@@ -690,6 +751,20 @@ public final class Engine {
                 let disk = disks[diskIndex]
                 for (volumeIndex, volume) in disk.allVolumes.enumerated()
                 where attempt.contains(volume.device) {
+                    // A volume's mounted snapshots come down with it. Found
+                    // on the tower 2026-12-02: Time Machine keeps its backups
+                    // mounted as snapshots of the destination, two dozen of
+                    // them under /Volumes/.timemachine. The park unmounted
+                    // the volume, left every one of those mounted, and said,
+                    // truthfully, "parked, but not safe to unplug".
+                    let snapshots = Self.snapshotMounts(of: volume, in: mountsBefore)
+                    if !snapshots.isEmpty, deadline.map({ Date() < $0 }) ?? true {
+                        report("Unmounting \(snapshots.count) snapshot(s) of \(volume.displayName)")
+                        let note = Self.unmountSnapshots(snapshots, of: volume, ops: ops, force: force)
+                        lock.lock()
+                        snapshotNotes.append(note)
+                        lock.unlock()
+                    }
                     let result = Self.unmountWithRetries(
                         volume, ops: ops, ladder: ladder, deadline: deadline,
                         force: force, knownHolders: timeMachineHolders[volume.device] ?? [],
@@ -700,6 +775,7 @@ public final class Engine {
                 }
             }
         }
+        notes.append(contentsOf: snapshotNotes.sorted())
         // Report in discovery order, whatever order the threads finished in.
         let results = indexedResults
             .sorted { ($0.disk, $0.volume) < ($1.disk, $1.volume) }
@@ -714,8 +790,11 @@ public final class Engine {
         // VERIFY with a fresh read. Never trust the callbacks alone, and never
         // read a failed read as an empty one (audit C1).
         let verifyStarted = Date()
+        // A destination left mounted for its backup is not this run's to
+        // answer for: it does not make the rest of the park unverified.
+        let leftForBackup = Set(waitingOnBackup.map(Self.key))
         var check = verify(targets, scope: scope, mayVanish: mayVanish,
-                           stage: "the park")
+                           leftMounted: leftForBackup, stage: "the park")
         timing.verify = Date().timeIntervalSince(verifyStarted)
         var checkedAt = Date()
         // The read this run verified the park on, taken before the spin-down
@@ -765,7 +844,7 @@ public final class Engine {
             if sent {
                 let again = Date()
                 let rechecked = recheckAfterSpinDown(check, targets: targets, scope: scope,
-                                                     mayVanish: mayVanish)
+                                                     mayVanish: mayVanish, leftMounted: leftForBackup)
                 check = rechecked.check
                 notes.append(contentsOf: rechecked.notes)
                 timing.verify += Date().timeIntervalSince(again)
@@ -817,7 +896,81 @@ public final class Engine {
                            missing: check.missing, notes: notes, timing: timing,
                            failure: failure, snapshot: check.snapshot,
                            safetyReason: check.snapshot?.verdict.reason(isIgnored: isIgnored),
+                           backupInProgress: waitingOnBackup,
                            keptParked: keptParked, checkedAt: checkedAt)
+    }
+
+    /// The longest a park waits for Time Machine to stop a backup it was
+    /// told to stop.
+    static let stopBackupWait: TimeInterval = 8
+
+    /// Asks Time Machine to stop and waits for it to say it has, asking again
+    /// each second. Before sleep it leaves 10 s of the deadline for the wake,
+    /// the unmounts and the read after them.
+    ///
+    /// - Returns: true once Time Machine says no backup is running.
+    private func stopBackup(deadline: Date?) -> Bool {
+        guard backups.stopBackup() else { return false }
+        let left = deadline.map { $0.timeIntervalSinceNow - 10 } ?? Self.stopBackupWait
+        let until = Date().addingTimeInterval(max(0, min(Self.stopBackupWait, left)))
+        while true {
+            if backups.backupStatus()?.running == false { return true }
+            guard Date() < until else { return false }
+            Thread.sleep(forTimeInterval: 1)
+        }
+    }
+
+    /// The mounted snapshots of a volume: every mount on its device other
+    /// than its own, whose source names a snapshot. The kernel writes one as
+    /// "com.apple.TimeMachine.2026-12-02-160852.backup@/dev/disk23s2".
+    static func snapshotMounts(of volume: Volume, in mounts: [KernelMount]) -> [KernelMount] {
+        mounts.filter { mount in
+            mount.bsdDevice == volume.device && mount.source.contains("@")
+                && mount.mountPoint != volume.mountPoint && !isProtectedMountPoint(mount.mountPoint)
+        }
+    }
+
+    /// Seconds to wait before each pass over a volume's snapshots.
+    nonisolated(unsafe) static var snapshotRetryPauses: [TimeInterval] = [0, 1, 2]
+
+    /// Unmounts a volume's snapshots, all at once: they are read-only, so
+    /// there is nothing to flush and no reason to queue them. Never refuses
+    /// the park over one. A snapshot that stays mounted is on the kernel's
+    /// mount table, where the verifying read finds it and withholds "safe to
+    /// power off"; this only says why.
+    ///
+    /// - Returns: one note for the report.
+    static func unmountSnapshots(_ snapshots: [KernelMount], of volume: Volume,
+                                 ops: DiskOperating, force: Bool) -> String {
+        let lock = NSLock()
+        var refusals: [String] = []
+        var left = snapshots
+        // Up to three passes. On the tower 2026-12-02, 19 of 20 came down at
+        // once and one answered busy, with nothing holding it a moment later:
+        // the same unmount by hand succeeded. A second pass is for that.
+        for pause in snapshotRetryPauses {
+            if pause > 0 { Thread.sleep(forTimeInterval: pause) }
+            refusals = []
+            var refused: [KernelMount] = []
+            let pass = left
+            DispatchQueue.concurrentPerform(iterations: pass.count) { index in
+                let result = ops.unmount(mountPoint: pass[index].mountPoint, force: force)
+                guard !result.success else { return }
+                lock.lock()
+                refusals.append(result.detail ?? "no reason given")
+                refused.append(pass[index])
+                lock.unlock()
+            }
+            left = refused
+            if left.isEmpty { break }
+        }
+        let name = volume.displayName
+        guard !refusals.isEmpty else {
+            return "\(name): \(snapshots.count) mounted snapshot(s) of it unmounted first. "
+                + "macOS mounts them again when it wants them."
+        }
+        return "\(name): \(refusals.count) of \(snapshots.count) mounted snapshot(s) of it would not unmount "
+            + "(\(refusals.sorted().first ?? "")). Not safe to power off while one is mounted."
     }
 
     /// The longest a wake waits, with no sleep coming. Backup, the slowest
@@ -905,12 +1058,12 @@ public final class Engine {
     }
 
     private func verify(_ expected: [Volume], scope: Scope, mayVanish: Set<String>,
-                        stage: String,
+                        leftMounted: Set<String> = [], stage: String,
                         claim: String = "Nothing is claimed as parked.") -> Verification {
         do {
             let snapshot = try discovery.discover()
             return Self.compare(expected, against: snapshot, scope: scope,
-                                mayVanish: mayVanish, isIgnored: isIgnored)
+                                mayVanish: mayVanish, leftMounted: leftMounted, isIgnored: isIgnored)
         } catch {
             return Verification(failure: "Could not verify \(stage): \(error). \(claim)")
         }
@@ -936,9 +1089,11 @@ public final class Engine {
     /// read, as before, to say what it is. So does a read that kept no copy,
     /// and a table that cannot be read.
     private func recheckAfterSpinDown(_ verified: Verification, targets: [Volume], scope: Scope,
-                                      mayVanish: Set<String>) -> (check: Verification, notes: [String]) {
+                                      mayVanish: Set<String>,
+                                      leftMounted: Set<String> = []) -> (check: Verification, notes: [String]) {
         let fullRead = {
-            self.verify(targets, scope: scope, mayVanish: mayVanish, stage: "after the spin-down",
+            self.verify(targets, scope: scope, mayVanish: mayVanish, leftMounted: leftMounted,
+                        stage: "after the spin-down",
                         claim: "Nothing is claimed as safe to power off.")
         }
         guard let before = verified.snapshot?.kernelMounts else { return (fullRead(), []) }
@@ -969,8 +1124,11 @@ public final class Engine {
     /// by UUID rather than by disk name. A bay renumbered between the two
     /// reads is still the same volume; one that cannot be found is reported
     /// missing, never counted as unmounted.
+    /// - Parameter leftMounted: keys of volumes this run chose to leave
+    ///   mounted, a Time Machine destination mid-backup. Mounted is what
+    ///   they are meant to be, so they do not count against the park.
     static func compare(_ expected: [Volume], against snapshot: DiskSnapshot, scope: Scope,
-                        mayVanish: Set<String>,
+                        mayVanish: Set<String>, leftMounted: Set<String> = [],
                         isIgnored: (String?) -> Bool) -> Verification {
         var result = Verification(snapshot: snapshot)
         let after = snapshot.disks.flatMap(\.allVolumes)
@@ -1003,7 +1161,8 @@ public final class Engine {
         }
         let counted = Set(result.stillMounted.map(\.device))
         for volume in neighbours
-        where volume.isMounted && !isIgnored(volume.uuid) && !counted.contains(volume.device) {
+        where volume.isMounted && !isIgnored(volume.uuid) && !counted.contains(volume.device)
+            && !leftMounted.contains(key(volume)) {
             result.stillMounted.append(volume)
         }
         return result
@@ -1152,6 +1311,29 @@ public final class Engine {
             attempts: usedAttempts)
     }
 
+    /// One volume's mount. An encrypted volume locks when it unmounts and
+    /// refuses every mount until it is unlocked (VolumeLock.swift), so a
+    /// locked one is unlocked first, with the password a person gave
+    /// DrivePark for it, and then mounted like any other.
+    static func unlockThenMount(_ volume: Volume, device: String, ops: DiskOperating,
+                                passphrase: (String) -> String?) -> (OpResult, LockProblem?) {
+        guard ops.isLocked(volumeBSDName: device) else {
+            return (ops.mount(volumeBSDName: device), nil)
+        }
+        guard let uuid = volume.uuid, let password = passphrase(uuid) else {
+            return (OpResult(success: false,
+                             detail: "it is encrypted and locked, and DrivePark has no password for it"),
+                    .noPassword)
+        }
+        let unlocked = ops.unlock(volumeBSDName: device, passphrase: password)
+        guard unlocked.success else {
+            let problem: LockProblem? = unlocked.detail == wrongPasswordDetail ? .passwordRefused
+                : unlocked.detail == notAllowedDetail ? .notAllowed : nil
+            return (unlocked, problem)
+        }
+        return (ops.mount(volumeBSDName: device), nil)
+    }
+
     public func mount(onlyDisks: Set<String>? = nil,
                       progress: (String) -> Void = { _ in }) -> MountOutcome {
         runMount(scope: onlyDisks.map(Scope.disks) ?? .everything, progress: progress)
@@ -1213,7 +1395,11 @@ public final class Engine {
             disks = before.disks.filter { $0.allVolumes.contains { $0.uuid.map(uuids.contains) ?? false } }
             inScope = { $0.uuid.map(uuids.contains) ?? false }
             asked = uuids.filter { !isIgnored($0) }.count
-            let lifting = ops.vetoedVolumeUUIDs.intersection(uuids)
+            // Only from a volume that is here to be mounted. A wake away from
+            // the dock used to lift the veto from every drive it could not
+            // find, so the next redock mounted all of them (2026-12-02).
+            let attached = Set(before.disks.flatMap(\.allVolumes).compactMap { $0.uuid?.lowercased() })
+            let lifting = ops.vetoedVolumeUUIDs.intersection(uuids).intersection(attached)
             if !lifting.isEmpty { ops.vetoedVolumeUUIDs = ops.vetoedVolumeUUIDs.subtracting(lifting) }
         }
         let targets = disks.flatMap(\.allVolumes).filter { inScope($0) && !isIgnored($0.uuid) }
@@ -1228,6 +1414,7 @@ public final class Engine {
         // unmount), so what remains is physics.
         let mountStarted = Date()
         let relocate = Self.relocator(discovery)
+        let passphrase = self.passphrase
         let lock = NSLock()
         var indexed: [(disk: Int, volume: Int, result: VolumeMountResult)] = []
         withoutActuallyEscaping(progress) { progress in
@@ -1244,9 +1431,12 @@ public final class Engine {
                     // Same check as the unmount: the read this mount started
                     // from can be older than the bay's current name.
                     let result: OpResult
+                    var lockProblem: LockProblem?
                     if let device = Self.currentDevice(of: volume, lastKnown: volume.device,
                                                        ops: ops, relocate: relocate) {
-                        result = ops.mount(volumeBSDName: device)
+                        if ops.isLocked(volumeBSDName: device) { report("Unlocking \(volume.displayName)") }
+                        (result, lockProblem) = Self.unlockThenMount(volume, device: device, ops: ops,
+                                                                     passphrase: passphrase)
                     } else {
                         result = OpResult(success: false,
                                           detail: "\(volume.device) no longer holds this volume and it was not found again")
@@ -1258,7 +1448,7 @@ public final class Engine {
                     lock.lock()
                     indexed.append((diskIndex, volumeIndex, VolumeMountResult(
                         volume: volume, success: result.success,
-                        detail: result.detail, duration: duration)))
+                        detail: result.detail, duration: duration, lockProblem: lockProblem)))
                     lock.unlock()
                 }
             }

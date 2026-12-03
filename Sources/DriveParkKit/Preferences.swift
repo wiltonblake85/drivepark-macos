@@ -110,6 +110,35 @@ public enum Preferences {
         set { _ = wakeKeysMigrated; store.set(max(0, newValue), forKey: wakeDelayKey) }
     }
 
+    /// Mount a Time Machine destination without being asked: when it comes
+    /// back after being unplugged, and when the Mac wakes or unlocks after an
+    /// automatic park took it down. On unless switched off, unlike the
+    /// triggers: it only ever mounts, and a backup drive that stays parked
+    /// with nobody noticing is the failure it exists to prevent (2026-12-02).
+    private static let mountTimeMachineKey = "mountTimeMachineByItself"
+    public static var mountTimeMachineByItself: Bool {
+        get { store.object(forKey: mountTimeMachineKey) == nil ? true : store.bool(forKey: mountTimeMachineKey) }
+        set { store.set(newValue, forKey: mountTimeMachineKey) }
+    }
+
+    /// What an automatic park with time to spare does about a backup in
+    /// progress: stop it and park (on), or park everything else and park the
+    /// destination when the backup finishes (off). Wekesa chose waiting at
+    /// 18:09 on 2026-12-02 and stopping at 21:35 the same evening, once the
+    /// drive was really parking, so it is a switch. On unless switched off:
+    /// an armed trigger is a request to be able to undock, and `tmutil
+    /// stopbackup` took 3 s on the tower. Sleep always stops; it cannot wait.
+    private static let stopBackupToParkKey = "stopBackupToPark"
+    public static var stopBackupToPark: Bool {
+        get { store.object(forKey: stopBackupToParkKey) == nil ? true : store.bool(forKey: stopBackupToParkKey) }
+        set { store.set(newValue, forKey: stopBackupToParkKey) }
+    }
+
+    /// How often a park that is waiting for a backup to finish asks Time
+    /// Machine whether it has. One tmutil launch each time, and only while
+    /// something is waiting.
+    public static let backupPollInterval: TimeInterval = 20
+
     /// How long a sleep-triggered park may take before DrivePark stops asking
     /// for more time. macOS allows roughly 30 s; stopping at 20 leaves room to
     /// verify and report before the machine goes down.

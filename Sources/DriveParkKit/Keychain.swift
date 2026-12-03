@@ -1,8 +1,9 @@
 // Keychain.swift: DrivePark's own secrets, in the login keychain.
 //
-// One today: the Transom token, which sat in plain text in the preferences
-// domain, readable by anything running as this user with `defaults read`
-// (audit, Low). The item is created by whichever DrivePark binary saves it,
+// Two kinds today. The Transom token, which sat in plain text in the
+// preferences domain, readable by anything running as this user with
+// `defaults read` (audit, Low). And, since 2026-12-02, the password of each
+// encrypted volume DrivePark may mount (VolumeLock.swift). The item is created by whichever DrivePark binary saves it,
 // so macOS trusts that binary to read it back without asking. Any other
 // binary gets the "allow access" dialog: the app for a token saved by `park
 // transom token`, or the reverse, and again after every rebuild of the CLI,
@@ -29,6 +30,15 @@ enum Keychain {
         guard SecItemCopyMatching(q as CFDictionary, &item) == errSecSuccess,
               let data = item as? Data else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    /// Whether there is such an item, asked for its attributes only: the
+    /// secret is not read, so this can run as often as the menu redraws.
+    static func exists(account: String) -> Bool {
+        var q = query(account)
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        q[kSecReturnAttributes as String] = true
+        return SecItemCopyMatching(q as CFDictionary, nil) == errSecSuccess
     }
 
     /// - Returns: the OSStatus, errSecSuccess when it was stored.

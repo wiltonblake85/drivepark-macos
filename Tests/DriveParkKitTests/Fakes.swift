@@ -95,8 +95,49 @@ final class FakeOps: DiskOperating {
         return unmountAnswers[volumeBSDName] ?? OpResult(success: true)
     }
 
+    /// Answers for an unmount by path, for refusals.
+    var unmountPathAnswers: [String: OpResult] = [:]
+
+    /// How many more times an unmount by path answers busy before it works.
+    var unmountPathRefusals: [String: Int] = [:]
+
+    func unmount(mountPoint: String, force: Bool) -> OpResult {
+        record("unmount-at \(mountPoint)\(force ? " force" : "")")
+        lock.lock(); defer { lock.unlock() }
+        if let left = unmountPathRefusals[mountPoint], left > 0 {
+            unmountPathRefusals[mountPoint] = left - 1
+            return OpResult(success: false, detail: "Resource busy", busy: true)
+        }
+        return unmountPathAnswers[mountPoint] ?? OpResult(success: true)
+    }
+
     func mount(volumeBSDName: String) -> OpResult {
         record("mount \(volumeBSDName)")
+        return OpResult(success: true)
+    }
+
+    /// Devices holding an encrypted volume that is locked. A successful
+    /// unlock takes the device out.
+    var locked: Set<String> = []
+    /// The password each locked device accepts.
+    var passwords: [String: String] = [:]
+    /// An unlock answer by device that has nothing to do with the password.
+    var unlockAnswers: [String: OpResult] = [:]
+
+    func isLocked(volumeBSDName: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return locked.contains(volumeBSDName)
+    }
+
+    /// Never records the password, like the real one.
+    func unlock(volumeBSDName: String, passphrase: String) -> OpResult {
+        record("unlock \(volumeBSDName)")
+        lock.lock(); defer { lock.unlock() }
+        if let answer = unlockAnswers[volumeBSDName] { return answer }
+        guard passwords[volumeBSDName] == passphrase else {
+            return OpResult(success: false, detail: wrongPasswordDetail)
+        }
+        locked.remove(volumeBSDName)
         return OpResult(success: true)
     }
 
@@ -155,6 +196,21 @@ final class FakeBackups: BackupReading {
     }
 
     func isBackupDestination(_ volume: Volume) -> Bool { backupRole.contains(volume.device) }
+
+    /// How often it was asked to stop.
+    private(set) var stopCalls = 0
+    /// False makes Time Machine impossible to ask.
+    var canBeAsked = true
+    /// False leaves the backup running after it was asked to stop.
+    var stopsWhenAsked = true
+
+    func stopBackup() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        stopCalls += 1
+        guard canBeAsked else { return false }
+        if stopsWhenAsked, var now = status { now.running = false; status = now }
+        return true
+    }
 }
 
 /// The tower's three APFS bays as captured on 2026-10-06, each its own
@@ -211,6 +267,8 @@ enum Tower {
 
 func engine(_ discovery: FakeDiscovery, _ ops: FakeOps,
             backups: FakeBackups = FakeBackups(),
-            ignored: @escaping (String?) -> Bool = { _ in false }) -> Engine {
-    Engine(discovery: discovery, ops: ops, backups: backups, isIgnored: ignored, retryDelays: [0])
+            ignored: @escaping (String?) -> Bool = { _ in false },
+            passphrase: @escaping (String) -> String? = { _ in nil }) -> Engine {
+    Engine(discovery: discovery, ops: ops, backups: backups, isIgnored: ignored,
+           passphrase: passphrase, retryDelays: [0])
 }

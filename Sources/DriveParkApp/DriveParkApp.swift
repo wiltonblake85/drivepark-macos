@@ -156,6 +156,16 @@ final class AppState: ObservableObject {
     @Published var launchAtLogin: Bool = LoginItem.isEnabled
     @Published var ignoredUUIDs: Set<String> = Preferences.ignoredVolumeUUIDs
     @Published var includeDiskImages: Bool = Preferences.includeDiskImages
+    @Published var mountTimeMachineByItself: Bool = Preferences.mountTimeMachineByItself
+    @Published var stopBackupToPark: Bool = Preferences.stopBackupToPark
+    /// What the last successful read says about the volumes themselves, by
+    /// lowercased volume UUID: which ones Time Machine backs up to, which are
+    /// encrypted, and which of those DrivePark has a password for. Read from
+    /// IOKit and the keychain's index, so a parked, locked, spun-down drive
+    /// is still known for what it is.
+    @Published var timeMachineUUIDs: Set<String> = []
+    @Published var encryptedUUIDs: Set<String> = []
+    @Published var passwordUUIDs: Set<String> = []
     /// Live progress while a park runs. Counting up, never down: the measured
     /// unmount time is bimodal, half a second or eleven, so a countdown would
     /// be wrong a third of the time and you would learn to distrust it.
@@ -182,7 +192,11 @@ final class AppState: ObservableObject {
     @Published var workingOn: String = ""
     private var tickTimer: Timer?
 
-    let engine = Engine()
+    /// Only the app hands the engine volume passwords (VolumeLock.swift).
+    let engine = Engine(passphrase: { VolumePasswords.read(volumeUUID: $0) })
+    private let timeMachine = SystemBackups()
+    /// Which volumes came back after being unplugged (Reconnect.swift).
+    private var reconnects = ReconnectTracker()
     private let triggers = TriggerCoordinator()
     private var timer: Timer?
     private let diskEvents = DiskEvents()
@@ -311,6 +325,7 @@ final class AppState: ObservableObject {
             readFailure = nil
             enclosureStalled = false
             lastVerifiedAt = Date()
+            noteVolumes(in: snapshot)
         case .failure(let error):
             let failure = error as? DiscoveryFailure
             if let partial = failure?.partial, !partial.isEmpty { disks = partial }
@@ -320,6 +335,87 @@ final class AppState: ObservableObject {
             lastFailedReadAt = Date()
         }
         pruneForceOffer()
+    }
+
+    /// Every successful read passes through here, whichever path made it.
+    private func noteVolumes(in snapshot: DiskSnapshot) {
+        let all = snapshot.disks.flatMap(\.allVolumes)
+        var backup: Set<String> = []
+        var encrypted: Set<String> = []
+        for volume in all {
+            guard let uuid = volume.uuid?.lowercased() else { continue }
+            if timeMachine.isBackupDestination(volume) { backup.insert(uuid) }
+            if volumeEncryption(ofVolume: volume.device).encrypted { encrypted.insert(uuid) }
+        }
+        let withPassword = encrypted.filter { VolumePasswords.has(volumeUUID: $0) }
+        if backup != timeMachineUUIDs { timeMachineUUIDs = backup }
+        if encrypted != encryptedUUIDs { encryptedUUIDs = encrypted }
+        if withPassword != passwordUUIDs { passwordUUIDs = withPassword }
+
+        let attached = Set(all.compactMap { $0.uuid?.lowercased() })
+        let back = reconnects.note(attached: attached, at: Date())
+        if !back.isEmpty { reconnected(back, in: snapshot) }
+        settleOwedAfterWake(attached: attached)
+    }
+
+    /// Volumes that were unplugged and are back (2026-12-02).
+    ///
+    /// The Time Machine destination mounts by itself, so backups run
+    /// whenever the tower is connected. Everything else stays as it was left:
+    /// still held if it was parked, and no longer the next wake's to bring
+    /// back, because an automatic park that was followed by an undock is not
+    /// one an unlock at the desk should undo.
+    private func reconnected(_ back: Set<String>, in snapshot: DiskSnapshot) {
+        forgetTriggerParks(volumes: back)
+        if let owed = owedAfterWake {
+            let left = owed.uuids.subtracting(back)
+            owedAfterWake = left.isEmpty ? nil : (left, owed.until, owed.reason)
+        }
+        guard Preferences.mountTimeMachineByItself else {
+            Preferences.recordDiagnostic(
+                "reconnect", "\(back.count) volume(s) back at \(Date()): mounting Time Machine by itself is off")
+            return
+        }
+        let uuids = Set(timeMachineVolumesToMount(reconnected: back, in: snapshot,
+                                                  isDestination: timeMachine.isBackupDestination,
+                                                  isIgnored: Preferences.isIgnored)
+            .compactMap { $0.uuid?.lowercased() })
+        guard !uuids.isEmpty else {
+            Preferences.recordDiagnostic(
+                "reconnect", "\(back.count) volume(s) back at \(Date()): no unmounted Time Machine destination among them")
+            return
+        }
+        Preferences.recordDiagnostic(
+            "reconnect", "\(back.count) volume(s) back at \(Date()): mounting Time Machine in \(Int(Preferences.wakeMountDelay))s")
+        // The same wait the wake path gives a dock that is still enumerating.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Preferences.wakeMountDelay) { [weak self] in
+            self?.mountOwed(uuids, subject: "The Time Machine drive",
+                            because: "it was plugged back in", logAs: "reconnect")
+        }
+    }
+
+    /// Mounts volumes nobody is there to ask for, and waits its turn the way
+    /// the wake mount does: six tries, five seconds apart.
+    func mountOwed(_ uuids: Set<String>, subject: String, because reason: String,
+                   logAs: String, attempt: Int = 0) {
+        guard !busy else {
+            guard attempt < 6 else {
+                Preferences.recordDiagnostic("reconnect", "\(logAs): still busy after 6 tries, left unmounted")
+                message = "Could not mount \(subject.prefix(1).lowercased() + subject.dropFirst()) after \(reason): something was still running."
+                return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                self?.mountOwed(uuids, subject: subject, because: reason, logAs: logAs, attempt: attempt + 1)
+            }
+            return
+        }
+        // Nothing to do when macOS, or a person, got there first.
+        let waiting = allVolumes.filter { volume in
+            !volume.isMounted && (volume.uuid.map { uuids.contains($0.lowercased()) } ?? false)
+        }
+        guard !waiting.isEmpty else { return }
+        _ = startMount(subject: subject, logAs: logAs, person: false,
+                       work: { $0.mount(volumeUUIDs: uuids) })
     }
 
     /// - Parameter diskChangeAt: when Disk Arbitration delivered the last
@@ -561,7 +657,9 @@ final class AppState: ObservableObject {
         return true
     }
 
-    private func startMount(subject: String, logAs: String,
+    /// - Parameter person: true when someone just asked for this mount. Only
+    ///   then may a locked volume put the password prompt on screen.
+    private func startMount(subject: String, logAs: String, person: Bool = true,
                             work: @escaping (Engine) -> MountOutcome) -> Bool {
         guard !busy else {
             Preferences.recordDiagnostic(
@@ -590,19 +688,139 @@ final class AppState: ObservableObject {
                         ? "\(subject) back online." + split
                         : "\(subject): \(mounted) of \(total) volumes mounted." + split
                 }
+                self.answerLocked(outcome.lockedOut, person: person)
             }
         }
         return true
+    }
+
+    /// An encrypted volume stayed locked: no password, or one macOS refused.
+    ///
+    /// Someone who just chose Mount is asked for it, and the mount runs
+    /// again. A mount DrivePark started by itself says what it needs, on the
+    /// menu and on a card, and stops: a password prompt that appears when
+    /// nobody asked for anything is how people learn to type passwords into
+    /// whatever asks.
+    private func answerLocked(_ locked: [(volume: Volume, problem: LockProblem)], person: Bool) {
+        guard let first = locked.first, let uuid = first.volume.uuid?.lowercased() else { return }
+        let name = first.volume.displayName
+        // Not about the password at all, so no prompt, asked for or not:
+        // macOS refused the unlock itself (VolumeLock.swift, notAllowedDetail).
+        if first.problem == .notAllowed {
+            message = "\(name) is still locked: macOS would not let DrivePark unlock it. Unlocking an external "
+                + "drive needs Full Disk Access. In System Settings > Privacy & Security > Full Disk Access, "
+                + "switch DrivePark on, then choose Mount \(name) again."
+            Notifier.shared.post(title: "\(name) did not mount", body: message)
+            Transom.post(title: "\(name) is not mounted",
+                         message: "macOS would not let DrivePark unlock it. DrivePark needs Full Disk Access; its menu says where.",
+                         symbol: "lock.fill", duration: 15, urgent: true)
+            return
+        }
+        guard person else {
+            message = first.problem == .noPassword
+                ? "\(name) is locked, and DrivePark has no password for it. Choose Mount \(name) and type it once."
+                : "macOS refused the password DrivePark has for \(name). Choose Mount \(name) and type it again."
+            Notifier.shared.post(title: "\(name) did not mount", body: message)
+            Transom.post(title: "\(name) is not mounted",
+                         message: "It is locked and DrivePark needs its password. Open the DrivePark menu and choose Mount.",
+                         symbol: "lock.fill", duration: 15, urgent: true)
+            return
+        }
+        guard let typed = PasswordPrompt.ask(volume: name,
+                                             reason: first.problem == .noPassword ? .locked : .refused) else {
+            message = "\(name) is still locked. Mount asks for its password again."
+            return
+        }
+        guard VolumePasswords.save(typed, volumeUUID: uuid, volumeName: name) else {
+            message = "The keychain would not keep the password for \(name), so it was not mounted."
+            return
+        }
+        passwordUUIDs.insert(uuid)
+        let uuids = Set(locked.compactMap { $0.volume.uuid?.lowercased() })
+        _ = startMount(subject: name, logAs: "manual, with its password",
+                       work: { $0.mount(volumeUUIDs: uuids) })
+    }
+
+    /// Set Password, from the menu: asked ahead of any mount, and checked
+    /// against the drive before it is kept, so a typo is found now and not
+    /// at the first mount nobody is watching.
+    func setPassword(for volume: Volume, reason: PasswordPrompt.Reason = .settingUp) {
+        guard let uuid = volume.uuid?.lowercased() else { return }
+        let name = volume.displayName
+        guard let typed = PasswordPrompt.ask(volume: name, reason: reason) else { return }
+        message = "Checking the password for \(name)…"
+        let device = volume.device
+        Task.detached {
+            let check = checkPassword(typed, forVolume: device, uuid: uuid)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                switch check {
+                case .notValid:
+                    self.message = "That password did not unlock \(name). Nothing was saved."
+                    self.setPassword(for: volume, reason: .refused)
+                case .valid, .couldNotCheck:
+                    guard VolumePasswords.save(typed, volumeUUID: uuid, volumeName: name) else {
+                        self.message = "The keychain would not keep the password for \(name)."
+                        return
+                    }
+                    self.passwordUUIDs.insert(uuid)
+                    if case .couldNotCheck(let why) = check {
+                        self.message = "Password for \(name) saved, but macOS could not check it (\(why)). "
+                            + "The next mount will show whether it is right."
+                    } else {
+                        self.message = "Password for \(name) checked and saved. DrivePark can mount it again after a park."
+                    }
+                }
+            }
+        }
+    }
+
+    func forgetPassword(for volume: Volume) {
+        guard let uuid = volume.uuid?.lowercased() else { return }
+        VolumePasswords.forget(volumeUUID: uuid)
+        passwordUUIDs.remove(uuid)
+        message = "Password for \(volume.displayName) forgotten. DrivePark cannot mount it after a park until it is set again."
+    }
+
+    /// Encrypted volumes DrivePark manages and has no password for. Each one
+    /// is a drive it can park and cannot bring back.
+    var volumesNeedingPassword: [Volume] {
+        volumes.filter { volume in
+            guard let uuid = volume.uuid?.lowercased() else { return false }
+            return encryptedUUIDs.contains(uuid) && !passwordUUIDs.contains(uuid)
+        }
+    }
+
+    func isTimeMachine(_ volume: Volume) -> Bool {
+        volume.uuid.map { timeMachineUUIDs.contains($0.lowercased()) } ?? false
+    }
+
+    func setMountTimeMachineByItself(_ on: Bool) {
+        Preferences.mountTimeMachineByItself = on
+        mountTimeMachineByItself = on
+    }
+
+    func setStopBackupToPark(_ on: Bool) {
+        Preferences.stopBackupToPark = on
+        stopBackupToPark = on
+        message = on
+            ? "An automatic park now stops a Time Machine backup and parks that drive with the rest."
+            : "An automatic park now waits for a Time Machine backup and parks that drive when it finishes."
     }
 
     // MARK: - Trigger-driven actions
 
     /// - Parameter completion: receives nil when no park was attempted, so a
     ///   caller holding sleep open can tell "done" from "never ran".
-    func park(trigger: ParkTrigger, deadline: Date?,
+    /// - Parameter backup: what to do about a backup in progress. Nobody is
+    ///   there to ask, so it is never `.refuseWhileBackingUp`: a park with
+    ///   time stops the backup or parks the rest and waits, by
+    ///   Preferences.stopBackupToPark (TriggerCoordinator), and a park
+    ///   before sleep always stops it.
+    func park(trigger: ParkTrigger, deadline: Date?, backup: BackupPolicy,
               completion: ((ParkOutcome?) -> Void)?) {
         runPark(only: nil, deadline: deadline, label: nil,
-                triggerLabel: trigger.reason, completion: completion)
+                triggerLabel: trigger.reason, backup: backup, completion: completion)
     }
 
     func setIncludeDiskImages(_ on: Bool) {
@@ -652,25 +870,85 @@ final class AppState: ObservableObject {
             return
         }
         wakeMountAttempts = 0
-        let uuids = Preferences.triggerParkedVolumeUUIDs
+        let record = Preferences.triggerParkedVolumeUUIDs
         let legacy = Preferences.legacyParkedByTrigger
+        let everything = Preferences.autoMountOnWake
+        let attached = Set(allVolumes.compactMap { $0.uuid?.lowercased() })
+        let here = record.intersection(attached)
+        // With "Mount automatically on wake" off, a wake still brings back
+        // the Time Machine destination and nothing else (2026-12-02): a
+        // backup drive an automatic park took down has no business staying
+        // down once someone is back at the Mac.
+        let uuids = everything ? here : here.intersection(timeMachineUUIDs)
+        // What the park took down and this read cannot find. A dock that is
+        // still enumerating after a wake brings them along in a few seconds;
+        // a tower that was unplugged does not. They are owed a mount for a
+        // minute and a half (noteVolumes), and after that they stay parked
+        // and held, which is what an undock should leave behind. The mount
+        // used to be asked for at once, found nothing, and lifted the veto
+        // from all of them, so the next redock mounted every drive.
+        let absent = record.subtracting(attached)
+        owedAfterWake = absent.isEmpty ? nil
+            : (absent, Date().addingTimeInterval(Self.wakeMountGrace), reason)
         // Spent whether or not every volume comes back. A wake mount that
-        // fails is reported once, not retried on every wake after it.
-        Preferences.triggerParkedVolumeUUIDs = []
-        Preferences.legacyParkedByTrigger = false
-        guard !uuids.isEmpty || legacy else {
-            Preferences.recordDiagnostic(
-                "wake", "\(reason): nothing left to mount, everything the automatic park took down was parked or mounted by hand since")
+        // fails is reported once, not retried on every wake after it. With
+        // auto-mount off, the drives it leaves parked stay on the record for
+        // the day that switch is turned on.
+        Preferences.triggerParkedVolumeUUIDs = everything ? [] : here.subtracting(uuids)
+        if everything { Preferences.legacyParkedByTrigger = false }
+        let mountAll = everything && legacy && record.isEmpty
+        guard !uuids.isEmpty || mountAll else {
+            Preferences.recordDiagnostic("wake", !absent.isEmpty
+                ? "\(reason): \(absent.count) volume(s) the automatic park took down are not attached yet, waiting \(Int(Self.wakeMountGrace))s for them"
+                : everything
+                    ? "\(reason): nothing left to mount, everything the automatic park took down was parked or mounted by hand since"
+                    : "\(reason): auto-mount is off, and no Time Machine destination was taken down by an automatic park")
             return
         }
         // No message here on purpose. The mount sets one when it finishes and
         // has counted what actually mounted.
-        _ = startMount(subject: "Drives parked automatically", logAs: "wake",
-                       work: uuids.isEmpty ? { $0.mount(onlyDisks: nil) }
-                                           : { $0.mount(volumeUUIDs: uuids) })
-        Preferences.recordDiagnostic("wake", uuids.isEmpty
+        _ = startMount(subject: everything ? "Drives parked automatically" : "The Time Machine drive",
+                       logAs: "wake", person: false,
+                       work: mountAll ? { $0.mount(onlyDisks: nil) }
+                                      : { $0.mount(volumeUUIDs: uuids) })
+        Preferences.recordDiagnostic("wake", mountAll
             ? "\(reason): mount started for everything, parked by an earlier build"
-            : "\(reason): mount started for \(uuids.count) volume(s) the automatic park took down")
+            : everything
+                ? "\(reason): mount started for \(uuids.count) volume(s) the automatic park took down"
+                : "\(reason): auto-mount is off, mount started for the Time Machine destination only")
+    }
+
+    /// Volumes an automatic park took down that were not attached when the
+    /// wake mount ran, until when they are still owed one, and why.
+    private var owedAfterWake: (uuids: Set<String>, until: Date, reason: String)?
+    /// How long after a wake a drive that shows up late still gets mounted.
+    static let wakeMountGrace: TimeInterval = 90
+
+    /// Called with every successful read. Mounts what the wake could not
+    /// find, now that it is here, by the same rule the wake itself used.
+    private func settleOwedAfterWake(attached: Set<String>) {
+        guard let owed = owedAfterWake else { return }
+        guard Date() < owed.until else {
+            owedAfterWake = nil
+            Preferences.recordDiagnostic(
+                "wake", "\(owed.reason): \(owed.uuids.count) volume(s) did not show up within \(Int(Self.wakeMountGrace))s, left parked")
+            return
+        }
+        let arrived = owed.uuids.intersection(attached)
+        guard !arrived.isEmpty else { return }
+        let left = owed.uuids.subtracting(arrived)
+        owedAfterWake = left.isEmpty ? nil : (left, owed.until, owed.reason)
+        let everything = Preferences.autoMountOnWake
+        let uuids = everything ? arrived : arrived.intersection(timeMachineUUIDs)
+        if !everything {
+            Preferences.triggerParkedVolumeUUIDs =
+                Preferences.triggerParkedVolumeUUIDs.union(arrived.subtracting(uuids))
+        }
+        guard !uuids.isEmpty else { return }
+        Preferences.recordDiagnostic(
+            "wake", "\(owed.reason): \(uuids.count) volume(s) showed up after the wake mount, mounting now")
+        mountOwed(uuids, subject: everything ? "Drives parked automatically" : "The Time Machine drive",
+                  because: owed.reason, logAs: "wake, late")
     }
 
     /// Bounded, so a permanently busy app cannot spin forever.
@@ -721,6 +999,9 @@ final class AppState: ObservableObject {
                         ? "All volumes back online, asked by the command line."
                         : "\(mounted) of \(total) volumes mounted."
                 }
+                // Asked from a terminal: nobody is at this menu to type a
+                // password, so a locked volume is said, not prompted for.
+                self.answerLocked(outcome.lockedOut, person: false)
             }
         }
     }
@@ -896,6 +1177,25 @@ final class AppState: ObservableObject {
             .map { $0.volume.displayName }
         let seconds = String(format: "%.1fs", outcome.timing.total)
 
+        // An automatic park that went around a backup (2026-12-02). Not the
+        // persistent "do NOT undock" card: nobody is at the desk, the wait
+        // ends by itself, and a card left up from last night would be the
+        // first thing read in the morning, long after it stopped being true.
+        if !outcome.backupInProgress.isEmpty {
+            let names = outcome.backupInProgress.map(\.displayName).joined(separator: ", ")
+            Notifier.shared.post(
+                title: "Parked, waiting on Time Machine",
+                body: "Time Machine is still backing up to \(names). DrivePark parks it when the backup finishes. Not safe to unplug yet.")
+            Transom.post(
+                title: "Parked, but not safe to undock yet",
+                message: "Time Machine is still backing up to \(names). DrivePark parks it when the backup finishes.",
+                symbol: "clock.arrow.circlepath",
+                duration: 15,
+                urgent: true)
+            Chime.partial.play()
+            return
+        }
+
         // The same answer the icon gives, from the same read. This used to
         // ask its own question about ignored volumes while the icon asked a
         // narrower one, and they could disagree (audit H1).
@@ -1024,6 +1324,12 @@ final class AppState: ObservableObject {
         let kept = outcome.keptParkedSentence.map { " " + $0 + " Mount brings them back." } ?? ""
         if let failure = outcome.failure {
             return outcome.didWork ? "Not parked. \(failure)" + kept : failure
+        }
+        if !outcome.backupInProgress.isEmpty {
+            let names = outcome.backupInProgress.map(\.displayName).joined(separator: ", ")
+            let waiting = "Time Machine is still backing up to \(names). DrivePark parks it when the backup finishes. Not safe to power off yet."
+            return outcome.didWork ? "Parked everything else\(trigger.map { " because \($0)" } ?? ""). " + waiting
+                                   : waiting
         }
         let notSafe = outcome.safetyReason.map { " Not safe to power off: \($0)." } ?? ""
         if outcome.parked && !outcome.didWork {
@@ -1286,7 +1592,11 @@ struct MenuContent: View {
         ForEach(state.disks, id: \.device) { disk in
             let actionable = disk.allVolumes.filter { !Preferences.isIgnored($0.uuid) }
             let mountedHere = actionable.contains { $0.isMounted }
-            let label = disk.allVolumes.map { $0.displayName }.joined(separator: ", ")
+            let names = disk.allVolumes.map { $0.displayName }.joined(separator: ", ")
+            // Said only when the name does not already say it.
+            let tagged = disk.allVolumes.contains { state.isTimeMachine($0) }
+                && !names.localizedCaseInsensitiveContains("Time Machine")
+            let label = tagged ? "\(names) (Time Machine)" : names
             if actionable.isEmpty {
                 Text("\(label) — ignored")
             } else {
@@ -1302,6 +1612,14 @@ struct MenuContent: View {
         }
         ForEach(state.unholdableVolumes, id: \.device) { volume in
             Text("⚠︎ \(volume.displayName) has no volume UUID, so DrivePark cannot keep it unmounted")
+        }
+        // An encrypted drive locks when it is parked. Without its password
+        // DrivePark can park it and cannot bring it back, and that should be
+        // said before the park, not found out after it.
+        ForEach(state.volumesNeedingPassword, id: \.device) { volume in
+            Button("⚠︎ \(volume.displayName) is encrypted: set its password so DrivePark can mount it again…") {
+                state.setPassword(for: volume)
+            }
         }
         Divider()
         Button(state.busy ? "Working…" : "Park Tower") {
@@ -1337,6 +1655,25 @@ struct MenuContent: View {
                         set: { state.setIgnored(volume, !$0) }))
                     .disabled(volume.uuid == nil)
             }
+            let encrypted = state.allVolumes.filter { volume in
+                volume.uuid.map { state.encryptedUUIDs.contains($0.lowercased()) } ?? false
+            }
+            if !encrypted.isEmpty {
+                Divider()
+                Text("Encrypted drives lock when parked. DrivePark unlocks them with these.")
+                ForEach(encrypted, id: \.device) { volume in
+                    let has = volume.uuid.map { state.passwordUUIDs.contains($0.lowercased()) } ?? false
+                    Button(has ? "Change Password for \(volume.displayName)…"
+                               : "Set Password for \(volume.displayName)…") {
+                        state.setPassword(for: volume)
+                    }
+                    if has {
+                        Button("Forget Password for \(volume.displayName)") {
+                            state.forgetPassword(for: volume)
+                        }
+                    }
+                }
+            }
         }
         Menu("Automation") {
             ForEach(ParkTrigger.allCases, id: \.self) { trigger in
@@ -1353,6 +1690,16 @@ struct MenuContent: View {
             Toggle("Mount automatically on wake", isOn: Binding(
                 get: { state.autoMountOnWake },
                 set: { state.setAutoMount($0) }))
+            Toggle("Mount the Time Machine drive by itself", isOn: Binding(
+                get: { state.mountTimeMachineByItself },
+                set: { state.setMountTimeMachineByItself($0) }))
+            Text("When it is plugged back in, and when you return after an automatic park")
+            Toggle("Stop a Time Machine backup to park", isOn: Binding(
+                get: { state.stopBackupToPark },
+                set: { state.setStopBackupToPark($0) }))
+            Text(state.stopBackupToPark
+                 ? "A screen-lock park stops the backup. Time Machine picks it up on the next one"
+                 : "A screen-lock park waits, and parks that drive when the backup finishes")
             Divider()
             Toggle("Keep DrivePark running (start at login, restart if it dies)", isOn: Binding(
                 get: { state.launchAtLogin },

@@ -1297,3 +1297,278 @@ veto held on it. Discovery, the step that refused every park, took 0.10 s.
 The 10.80 s unmount is the open Photos stall (2026-10-11): diskarbitrationd
 logged PhotosReliveWidget and PhotosPosterProvider "not responding" at
 18:11:41.18. This is the first time PhotosReliveWidget has been named.
+
+### The Time Machine drive: parks around a backup, unlocks to mount, comes back by itself, BUILT 2026-12-02
+
+Wekesa made a bay of the tower his Time Machine destination (volume "Time
+Machine", APFS, Backup role, encrypted, 4 TB) and asked for two things: park
+it as normal when the screensaver starts, and mount only that drive by itself
+when the MacBook is plugged back into the dock, so backups run whenever the
+tower is connected. Reading the code and the Mac that evening turned up three
+defects that stood between him and that, none of them visible until a
+destination existed.
+
+**Decided by Wekesa, 2026-12-02.** (1) A backup running when an automatic
+park fires: park the other drives now, wait for the backup, park the
+destination when it ends; before sleep, where there is no time to wait, stop
+the backup and park. (2) After an undock only the Time Machine drive returns
+by itself; the others stay parked until he asks. (3) The drive's password may
+be kept in the keychain under DrivePark, typed once.
+
+**Defect 1: a parked encrypted volume could never be mounted again.** Measured
+on a scratch FileVault APFS volume in a disk image, macOS 27.2.1:
+
+| Step | Answer |
+|---|---|
+| `diskutil unmount` | volume reads `Locked: Yes` |
+| DADiskMount on it | refused in 0.06 s, status 0xc04d, no dissenter string |
+| `diskutil mount` | "This is an encrypted and locked APFS Volume; use diskutil apfs unlockVolume" |
+| Either, with macOS's own keychain item in place (Encrypted Volume Password, service and account the volume UUID) | the same refusals: neither reads the keychain |
+| `diskutil apfs unlockVolume -nomount -stdinpassphrase`, right password | status 0, "Unlocked but did not mount" |
+| The same, wrong password | status 1, "Passphrase incorrect or user does not exist" |
+| DADiskMount after the unlock | mounted in 0.07 s |
+| `diskutil apfs unlockVolume -user <volume UUID> -verify -stdinpassphrase` | "Passphrase valid" (0) or "Passphrase not valid" (1), lock state untouched, mounted or not |
+
+So every park of the destination, by hand or by trigger, left it down until
+it was replugged, and DrivePark's own Mount could not help. Now a mount reads
+the lock from IOKit (`Encrypted` and `Locked` on the APFS volume, in-process,
+readable while the volume is unmounted and the drive asleep), unlocks with
+the password DrivePark holds for that volume UUID, and then mounts through
+Disk Arbitration as before (VolumeLock.swift, `Engine.unlockThenMount`). The
+password goes to diskutil on standard input, never in the arguments, a log,
+a note or a message. One keychain item per volume, DrivePark's own. Only the
+app reads them; the CLI never opens the keychain and says to use the menu.
+
+A locked volume with no password, or a refused one, is told apart from every
+other failure (`MountOutcome.lockedOut`). Someone who just chose Mount gets
+the prompt and the mount runs again. A mount nobody asked for (wake,
+reconnect, the CLI through the app) says what it needs on the menu and a card
+and stops: a password prompt that appears when nobody asked for anything is
+how people learn to type passwords into whatever asks. The menu warns about
+an encrypted drive with no password before it is ever parked, and Set
+Password checks what is typed against the drive (`-verify`) before keeping
+it, so a typo is found at the desk and not at the first unattended mount.
+
+**Defect 2: a screen lock that landed in a backup parked nothing.** The
+automatic park was refused whole, every drive stayed mounted, and nothing
+tried again when the backup ended. With hourly backups that is most days.
+`BackupPolicy.parkTheRest`: the destination comes out of the run entirely
+(not unmounted, not vetoed, not spun down, not counted against the verifying
+read), everything else parks, and the outcome names the destination in
+`backupInProgress`. TriggerCoordinator then asks `tmutil status` every 20 s
+and runs the same park again when the backup ends; if another has started it
+waits again. The wait checks for itself that the screen is still locked (or
+the displays still off) before it parks anything, so it can never park the
+backup drive under someone who has come back. The card for the first park is
+"Parked, but not safe to undock yet", fifteen seconds and not persistent:
+nobody is at the desk, and a persistent card from last night would be read
+in the morning long after it stopped being true. The ordinary "Safe to
+undock" follows when the destination goes down.
+
+`.stopBackupIfRunning` used to unmount under the backup and hope. It now runs
+`tmutil stopbackup` and asks each second, up to 8 s (never inside the last
+10 s before sleep), whether the backup has stopped, then unmounts either way
+and says which it was. The sleep trigger uses it: sleep cuts the backup off
+regardless, and a lid closing is usually an undock.
+
+**Defect 3: a wake away from the dock unparked the whole tower.** After an
+automatic park, unlocking the MacBook somewhere else ran the wake mount with
+no drives attached. It found nothing, spent its record, and lifted the veto
+from every volume it had been asked for, so the next redock mounted all of
+them. `runMount` now lifts the veto only from volumes on the fresh read. And
+the wake mount no longer spends what it cannot find at once: volumes the
+automatic park took down that are not attached are owed a mount for 90 s
+(`owedAfterWake`), which covers a dock still enumerating after a wake, and
+after that they stay parked and held.
+
+**The destination mounts by itself** (one switch in Automation, on unless
+turned off), in two cases. Reconnect: `ReconnectTracker` follows the attached
+volume UUIDs from one successful read to the next, and a destination that
+was missing for at least 30 s and is back, unmounted, is mounted alone with
+`mount(volumeUUIDs:)`, which lifts the veto from it alone. Thirty seconds
+because a fixed-media bridge can drop off the bus and return in a few, and a
+backup drive mounted on a blink, screen locked and "Safe to undock" already
+posted, is how it gets pulled mid-write. Nothing counts at the first read
+after launch. Wake: with "Mount automatically on wake" off (his setting), a
+wake or unlock still brings back a destination an automatic park took down,
+and only that. A destination parked by hand stays parked through a wake, like
+any drive parked by hand, and comes back on a reconnect.
+
+Everything else that reconnects is taken off the automatic-park record, so an
+unlock at the desk afterwards does not bring it back. One limit, stated
+rather than hidden: with "Mount automatically on wake" on, a lid closed at
+the dock, carried away and reopened at the dock without the Mac waking in
+between looks exactly like a sleep at the desk, and every drive the sleep
+park took down comes back. DrivePark reads nothing while asleep.
+
+A destination is known by the APFS Backup role, read from IOKit, which was
+confirmed readable on an unmounted, locked volume. The plan had a remembered
+list of destination UUIDs; the role made it unnecessary. An HFS+ destination
+has no role and is known only while mounted, so it parks correctly and does
+not come back by itself.
+
+**tmutil, captured from a real backup at last** (20:30, mid-copy). `tmutil
+status -X`: Running, BackupPhase, DestinationID, DestinationMountPoint,
+Progress. `tmutil destinationinfo -X`: Kind, ID, Name, LastDestination,
+MountPoint. Both as the 2026-10-06 code assumed from the documentation; the
+capture is now a test.
+
+**Also read that evening, and his to settle.** The only trigger armed is
+"Park when the Mac sleeps", the Mac never sleeps on AC, and "Mount
+automatically on wake" is off. His screensaver starts at 20 minutes with the
+lock immediate, so "when the screensaver starts" is the screen-lock trigger,
+which is off. Until it is on, nothing parks at the screensaver.
+
+Tests at the first install: 213, the 178 from before plus 35: UnlockTests (17), TimeMachineDriveTests
+(16), BackupCardTests (1), and ScratchVolumeTests (1), which is skipped unless a scratch volume is
+named and then drives the real IOKit read, the real unlock and the real mount
+against it; it passed on the scratch image. Ten mutations, each caught: mount
+a locked volume without unlocking, lift the veto from absent volumes, park
+the destination under parkTheRest, count a blink as a reconnect, read "not
+valid" as valid, never ask Time Machine to stop, count the destination
+against the park, keep the veto on it, report a wrong password as a plain
+failure, report everything attached at launch as reconnected.
+
+Owed, all on the tower after an install: the password set and checked from
+the menu; park and Mount of the destination by hand; a screen lock during a
+backup, through to the second park; a lid-close sleep during a backup, to
+learn how long `tmutil stopbackup` takes against the 20 s budget; an undock
+and redock; and whether Time Machine starts a backup on its own once the
+destination mounts.
+
+**Installed 21:07** with build-app.sh (build 59, Developer ID, timestamped).
+The restart dropped the veto on Plex and Backup 2026; both stayed unmounted.
+Wekesa set the password from the menu warning (keychain item "DrivePark:
+password for Time Machine") and switched on "Park when the screen locks".
+
+**First field test, 21:12, and what it found.** Park Tower by the shortcut,
+Time Machine idle: `park (manual): 21.29s total (discover 0.09, wake 8.29,
+images 0.01, unmount 11.38, verify 0.46, spin-down 1.04)`, all four volumes
+unmounted and held. The card said "Tower parked, but not safe to unplug",
+and it was right. Time Machine keeps its backups mounted as snapshots of the
+destination, one mount each under /Volumes/.timemachine/<volume UUID>/, with
+a source like `com.apple.TimeMachine.2026-12-02-160852.backup@/dev/disk23s2`.
+There were 24. The park unmounted the volume and left all 24 mounted, and
+while any snapshot is mounted the volume stays unlocked (`Mounted: No,
+Locked: No`). The mount table cross-check (audit H2) is what caught it: the
+menu never said safe.
+
+A snapshot has no BSD name of its own. Both of these took one down, with
+nothing running as root: `diskutil unmount <its mount point>` (0.26 s), and
+DADiskCreateFromVolumePath on its mount point followed by DADiskUnmount
+(0.60 s, described by Disk Arbitration with no BSD name and the volume name
+"Time Machine@snap-8501").
+
+Fix, BUILT 21:20, NOT YET INSTALLED: a park unmounts a volume's mounted
+snapshots, all at once, right before the volume itself
+(`Engine.snapshotMounts`, `Engine.unmountSnapshots`,
+`DiskOperating.unmount(mountPoint:)`). A snapshot that refuses does not stop
+the park; it is named in a note, and the verifying read withholds "safe to
+power off" as it did tonight. The snapshots of a destination left to its
+backup are left with it. Nothing remounts them afterwards: macOS does when it
+wants them. 217 tests, 4 more in SnapshotMountTests.
+
+The mount back, 21:16, through the app from `park mount --only`: Time Machine
+in 0.60 s and Bottom Drawer in 8.95 s (spin-up). Time Machine was never
+locked in this test, because its snapshots were still mounted, so the unlock
+with the stored password has still not run on the real drive. It will the
+first time a park takes the snapshots down.
+
+**Second install 21:18, with the snapshot fix, and the second field test.**
+Park Tower by the shortcut, 21:18:53: `park (manual): 8.97s total (discover
+0.15, wake 0.19, images 0.02, unmount 6.94, verify 0.44, spin-down 1.20)`.
+19 of the 20 snapshots then mounted came down. One answered busy
+(diskarbitrationd logged busy vnodes at 21:18:57) and nothing held it a
+moment later: the same unmount by hand at 21:19 succeeded. With all of them
+down the volume read `Locked: Yes` and `park status` said "all 4 volume(s)
+unmounted. Safe to power off the enclosure." The snapshot unmount now makes
+up to three passes, 0, 1 and 2 s apart, for that one.
+
+**The unlock does not work on the real drive, OPEN.** `park mount --only
+disk22` through the app at 21:20: `mount (command line): 0.37s total`,
+disk23s2 FAILED in 0.15 s, the volume still locked. The reason is a private
+note in the log. Run from a test process against the same volume, the same
+DiskOps calls answered:
+
+- unlock: "Error unlocking APFS Volume: This operation is restricted by
+  Sandbox; check your settings in System Settings > Privacy & Security >
+  Files and Folders (-69464)", status 1, 0.16 s
+- password check (`-verify`): the same refusal, 0.13 s
+
+That is macOS's privacy control over external drives, decided by the app
+that started diskutil, and the scratch disk image never met it: an image is
+not an external drive. The app failed in the same 0.15 s without naming a
+password problem, which fits the same refusal, but that is not yet read from
+the app itself. It also means the password Wekesa typed was most likely kept
+unchecked. Until this is settled DrivePark can park the destination and
+cannot mount it: Disk Utility's Mount, which uses the password macOS saved,
+is the way back.
+
+Built, NOT YET INSTALLED (221 tests): the refusal is told apart from a wrong
+password (`LockProblem.notAllowed`, never a password prompt, the menu says
+what to allow); every unlock and password check records what macOS answered
+under `diag_unlock` and `diag_passwordCheck`, never the password, so the
+app's own reason can be read with `defaults read`.
+
+Left at 21:24: Bottom Drawer mounted; Time Machine unmounted, locked, not
+vetoed; Plex and Backup 2026 unmounted and held.
+
+**Third install 21:27, and the cause, read from the app this time.** Wekesa
+confirmed Removable Volumes is on for DrivePark under Files and Folders.
+Mount through the app at 21:28:41 failed the same way, and `diag_unlock` now
+holds the app's own answer: the privacy refusal. The system log for that
+second says which permission:
+
+    sandboxd rejected approval request from diskutil for
+    kTCCServiceSystemPolicyAllFiles (/dev/disk23s2): denied
+
+with `com.wiltonblake.drivepark` as the responsible process. The unlock
+opens the raw device, and that is Full Disk Access, not Removable Volumes.
+macOS's own message ("Files and Folders") points at the wrong pane; the
+app's message now names Full Disk Access (built, not installed). No public
+API unlocks an APFS volume, and a privileged helper is a non-goal (section
+6), so the choices are his: grant DrivePark Full Disk Access, or keep the
+destination out of automatic parks.
+
+**Full Disk Access granted, fourth install 21:32, and the unlock works.**
+Wekesa chose to grant DrivePark Full Disk Access. With the tower parked and
+the destination locked, `park mount --only disk22` through the app at
+21:32:47: `mount (command line): 1.26s total (discover 0.12, mount 0.69,
+verify 0.45)`, `diag_unlock` "disk23s2: unlocked", the volume `Mounted: Yes,
+Locked: No`. The 0.69 s is the unlock with the stored password and the Disk
+Arbitration mount together, which also proves the password he typed, the one
+the check could not verify, is the right one. The park before it, Bottom
+Drawer alone: 1.42 s, "Tower parked, safe to unplug". Bottom Drawer back in
+9.23 s (spin-up).
+
+Left at 21:33 as found: Time Machine and Bottom Drawer mounted, Plex and
+Backup 2026 unmounted and held. 221 tests. Not committed.
+
+Still owed, none of it seen yet: a screen lock that lands in a backup,
+through to the second park; a lid-close sleep during a backup and how long
+`tmutil stopbackup` takes; an undock and redock, including whether macOS
+unlocks the volume itself on attach while the veto refuses the mount; the
+wake mount after a screen-lock park; and whether Time Machine starts a
+backup on its own once the destination mounts (none had started 20 s after
+this mount, with the last backup 35 minutes old).
+
+**Decision 1 changed, 21:35: stop the backup at a screen lock too.** Once the
+drive was really parking, Wekesa asked for the screensaver park to stop a
+running backup and park, as the sleep park does, instead of waiting for it.
+Measured first, on the tower, with a backup started for the purpose and in
+its Copying phase: `tmutil stopbackup` returned at once, needed no root, and
+`tmutil status` read not running 3 s later. Both behaviours stay, behind one
+Automation switch, "Stop a Time Machine backup to park", on unless switched
+off (`Preferences.stopBackupToPark`). On: an automatic park stops the backup
+and parks the destination with the rest. Off: the 18:09 decision, park the
+rest and park the destination when the backup ends. A park that was told to
+stop a backup and did not come out parked while one is still running falls
+back to the same wait. A backup stopped this way is not lost: Time Machine
+picks it up on its next run. What it costs is a long backup, the first one or
+one after a big change, being cut short at every screensaver until he is at
+the desk long enough for it to finish. BUILT, NOT YET INSTALLED.
+
+Installed 21:39 (fifth install of the evening, build 59 still: nothing is
+committed). The switch is at its default, on. Not yet seen from a real screen
+lock. Left as found: Time Machine and Bottom Drawer mounted, Plex and Backup
+2026 unmounted, no longer held after the restart.
